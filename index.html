@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Phòng Game Chung</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#14161c;color:#eee;font:15px/1.5 system-ui,sans-serif}
+header{display:flex;gap:6px;padding:8px;background:#1d2029;flex-wrap:wrap}
+select,button,input,textarea{font:inherit;color:#eee;background:#2a2e3a;border:1px solid #3a4050;border-radius:8px;padding:6px 10px}
+button{cursor:pointer}button:disabled{opacity:.4}
+#log{flex:1;overflow:auto;padding:10px}
+.msg{max-width:92%;margin:0 0 10px;padding:8px 12px;border-radius:12px;background:#222632}
+.me{margin-left:auto;background:#2d4a7c}
+.who{font-size:12px;opacity:.65}
+.text{white-space:pre-wrap;overflow-wrap:anywhere}
+pre{white-space:pre;overflow:auto;max-height:240px;background:#0c0d11;padding:8px;border-radius:8px;font-size:12px}
+.tools{display:flex;gap:6px}
+#info{padding:0 10px;color:#ffcf6b;font-size:13px}
+footer{display:flex;gap:6px;padding:8px}
+textarea{flex:1;resize:none;height:64px}
+.full{position:fixed;inset:0;background:#000;display:none;flex-direction:column;z-index:2}
+.full iframe{flex:1;border:0;background:#fff}
+#login{position:fixed;inset:0;background:#14161c;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;z-index:3}
+</style>
+</head>
+<body>
+<form id="login">
+  <h2>Phòng Game Chung</h2>
+  <input id="name" placeholder="Tên của bạn" required maxlength="20">
+  <input id="pass" type="password" placeholder="Mật khẩu phòng" required>
+  <button>Vào phòng</button>
+  <div id="loginErr"></div>
+</form>
+<header>
+  <select id="key" title="Đổi key"></select>
+  <button id="retry">Gửi lại</button>
+  <button id="export">Tải lịch sử</button>
+  <button id="import">Nạp lịch sử</button>
+  <button id="clear">Xóa chat</button>
+  <input id="file" type="file" accept=".json" hidden>
+</header>
+<div id="log"></div>
+<div id="info"></div>
+<footer>
+  <textarea id="input" placeholder="Nhắn cho AI..."></textarea>
+  <button id="sendBtn">Gửi</button>
+</footer>
+<div class="full" id="game">
+  <button id="close">✕ Đóng game</button>
+  <iframe id="frame" sandbox="allow-scripts allow-pointer-lock"></iframe>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let name = '', pass = '', st = { history: [], keys: [] }, live = null, ctrl = null;
+try { $('name').value = localStorage.name || ''; } catch {}
+
+async function api(url, data) {
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'x-pass': pass, 'content-type': 'application/json' }, body: JSON.stringify(data || {}) });
+    const j = await r.json();
+    if (!r.ok) { $('info').textContent = j.error; return false; }
+    return true;
+  } catch { $('info').textContent = 'Mất kết nối máy chủ'; return false; }
+}
+
+async function connect() {
+  ctrl?.abort();
+  ctrl = new AbortController();
+  try {
+    const r = await fetch('/stream', { headers: { 'x-pass': pass }, signal: ctrl.signal });
+    if (r.status === 401) { $('loginErr').textContent = 'Sai mật khẩu'; $('login').style.display = 'flex'; return; }
+    if (!r.ok) throw new Error();
+    $('login').style.display = 'none';
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      lines.filter(Boolean).forEach(l => handle(JSON.parse(l)));
+    }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  $('info').textContent = 'Đang kết nối lại...';
+  setTimeout(connect, 3000);
+}
+
+function handle(ev) {
+  if (ev.type === 'state') {
+    st = ev; render();
+    if ($('info').textContent === 'Đang kết nối lại...') $('info').textContent = '';
+  }
+  if (ev.type === 'info') $('info').textContent = ev.text;
+  if (ev.type === 'delta' && live) {
+    const log = $('log'), bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+    st.partial += ev.text;
+    live.textContent = st.partial;
+    if (bottom) log.scrollTop = log.scrollHeight;
+  }
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// Tách khối code để có nút Chạy / Sao chép / Tải về
+function bubble(m) {
+  const box = el('div', 'msg' + (m.role === 'user' && m.name === name ? ' me' : ''));
+  box.append(el('div', 'who', m.name || 'Claude'));
+  m.text.split(/```/).forEach((part, i) => {
+    if (i % 2 === 0) { if (part.trim()) box.append(el('div', 'text', part.trim())); return; }
+    const nl = part.indexOf('\n');
+    const lang = part.slice(0, nl).trim(), code = part.slice(nl + 1);
+    const tools = el('div', 'tools');
+    const add = (label, fn) => { const b = el('button', '', label); b.onclick = fn; tools.append(b); };
+    if (lang === 'html') add('▶ Chạy game', () => { $('frame').srcdoc = code; $('game').style.display = 'flex'; });
+    add('Sao chép', () => navigator.clipboard.writeText(code));
+    add('Tải về', () => download(lang === 'html' ? 'game.html' : 'code.txt', code));
+    box.append(tools, el('pre', '', code));
+  });
+  return box;
+}
+
+function render() {
+  const log = $('log');
+  log.replaceChildren(...st.history.map(bubble));
+  live = null;
+  if (st.busy) {
+    const box = el('div', 'msg');
+    live = el('div', 'text', st.partial || 'Đang suy nghĩ...');
+    box.append(el('div', 'who', 'Claude'), live);
+    log.append(box);
+  }
+  log.scrollTop = log.scrollHeight;
+  $('key').replaceChildren(...st.keys.map((k, i) => new Option(k.name + (k.status === 'ok' ? '' : ' (' + k.status + ')'), i)));
+  $('key').value = st.current;
+  ['sendBtn', 'retry', 'key', 'import', 'clear'].forEach(id => $(id).disabled = st.busy);
+}
+
+function download(file, text) {
+  const a = el('a');
+  a.href = URL.createObjectURL(new Blob([text]));
+  a.download = file;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$('login').onsubmit = e => {
+  e.preventDefault();
+  name = $('name').value.trim();
+  pass = encodeURIComponent($('pass').value);
+  try { localStorage.name = name; } catch {}
+  $('loginErr').textContent = 'Đang vào... (Render free có thể mất khoảng 1 phút để thức dậy)';
+  connect();
+};
+$('sendBtn').onclick = async () => {
+  const text = $('input').value.trim();
+  if (!text) return;
+  $('info').textContent = '';
+  if (await api('/send', { name, text })) $('input').value = '';
+};
+$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) { e.preventDefault(); $('sendBtn').click(); } };
+$('key').onchange = e => api('/key', { index: Number(e.target.value) });
+$('retry').onclick = () => { $('info').textContent = ''; api('/retry'); };
+$('export').onclick = () => download('lich-su.json', JSON.stringify(st.history));
+$('import').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const history = JSON.parse(await f.text());
+    if (confirm('Thay toàn bộ chat hiện tại bằng file này?')) await api('/import', { history });
+  } catch { $('info').textContent = 'File không đúng'; }
+  e.target.value = '';
+};
+$('clear').onclick = () => { if (confirm('Xóa toàn bộ chat của cả 2 người?')) api('/clear'); };
+$('close').onclick = () => { $('game').style.display = 'none'; $('frame').srcdoc = ''; };
+</script>
+</body>
+</html>
